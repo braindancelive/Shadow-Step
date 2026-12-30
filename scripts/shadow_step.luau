@@ -1,4 +1,4 @@
--- Shadow Step 0.5. R requests knockout, F requests a native attack.
+-- Shadow Step 0.6.0-test.1. R requests knockout, F requests a native attack.
 local N=vise.native.call
 local function flag(k,s,...)
     local v=N(k,s,...)
@@ -16,40 +16,69 @@ local function ok(h)
 end
 local function xyz(h) return N("ENTITY::GET_ENTITY_COORDS","h,b->v3",h,true) end
 local function rear(h,x,y,d)
-    local a=N("ENTITY::GET_ENTITY_HEADING","h->f32",h)
-    return math.abs(a)<=6.29 and (-math.sin(a)*x+math.cos(a)*y)<-0.72*d
+    local fx,fy=N("ENTITY::GET_ENTITY_FORWARD_VECTOR","h->v3",h)
+    return fx*x+fy*y < -.72*d
 end
-local function find(start)
+local function log(s) (vise.log or print)("[Shadow Step] "..s) end
+local target,player,model,remaining,duration
+local reason,observed="starting",false
+local function reject(why)
+    reason=why
+    return nil
+end
+local function find()
+    observed=false
     local mission
     if vise.story and vise.story.is_mission_active then mission=vise.story.is_mission_active()
     else mission=N("VISE::_IS_MISSION_ACTIVE","->b") end
-    if (mission~=false and mission~=0) or not flag("PLAYER::IS_PLAYER_PLAYING","i32->b",0) then return end
+    if mission~=false and mission~=0 then return reject("mission active or unknown") end
+    if not flag("PLAYER::IS_PLAYER_PLAYING","i32->b",0) then return reject("player inactive") end
     local me=N("PLAYER::PLAYER_PED_ID","->h")
-    if not ok(me) or flag("WEAPON::_IS_WEAPON_SELECTION_DISABLED_FOR_PED","h,u32->b",me,0) then return end
+    if not ok(me) then return reject("player unavailable") end
     local x,y,z=xyz(me)
-    local out=buffer.create(16)
-    if not flag("PED::GET_CLOSEST_PED","v3,f32,b,b,buf,b,b,b,b->b",x,y,z,1.65,true,true,out,false,true,true,true) then return end
-    local h=buffer.tostring(out)
+    local g=N("PED::GET_PED_GRAPPLE_STATE","h->i32",me)
+    observed=type(g)=="number" and g>=0
+    local h=target
+    if not h then
+        local out=buffer.create(16)
+        if not flag("PED::GET_CLOSEST_PED","v3,f32,b,b,buf,b,b,b,b->b",x,y,z,2.4,true,true,out,false,true,true,true) then
+            return reject("no candidate, grapple="..tostring(g))
+        end
+        h=buffer.tostring(out)
+    end
     if h==me or not ok(h) or not ped("IS_PED_HUMAN",h) or ped("IS_PED_A_PLAYER",h)
-        or h==N("PLAYER::_GET_PARTNER_PED","->h") or flag("ENTITY::IS_ENTITY_A_MISSION_ENTITY","h->b",h)
-        or not flag("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY","h,h,i32,i32->b",me,h,1,1) then return end
+        or h==N("PLAYER::_GET_PARTNER_PED","->h") then return reject("invalid or protected target") end
+    if flag("ENTITY::IS_ENTITY_A_MISSION_ENTITY","h->b",h) then return reject("mission entity") end
     local tx,ty,tz=xyz(h)
     local dx,dy=x-tx,y-ty
     local d=math.sqrt(dx*dx+dy*dy)
-    if d>1.65 or math.abs(z-tz)>.85 then return end
-    local g=N("PED::GET_PED_GRAPPLE_STATE","h->i32",me)
+    if d>2.4 or math.abs(z-tz)>.85 then return reject("out of reach") end
     local held=ped("GET_PED_IS_BEING_GRAPPLED",h)
-    if start and not held and g==-1 then
-        if d<.25 or not rear(h,dx,dy,d) or not rear(me,dx,dy,d) or held or g~=-1
-            or N("ENTITY::GET_ENTITY_SPEED","h->f32",me)>1.35 or ped("_IS_PED_ALERTED",h)
+    local engaged=held or observed
+    local paired=false
+    if engaged then
+        if not target then return reject("grab without prior stealth approach, previous="..(reason:match("^grab without") and "unarmed" or reason)) end
+        if held then
+            local who=N("PED::_GET_PED_GRAPPLER","h->h",h)
+            paired=who==me
+            if not paired and type(who)=="string" and #who==16 and vise.native.handle_valid(who) then
+                return reject("other grappler")
+            end
+        end
+        reason="grapple="..tostring(g).." held="..tostring(held).." owner="..tostring(paired)
+    else
+        if flag("WEAPON::_IS_WEAPON_SELECTION_DISABLED_FOR_PED","h,u32->b",me,0) then return reject("restricted area") end
+        if d<.20 or not rear(h,dx,dy,d) or not rear(me,dx,dy,d) then return reject("angle") end
+        if N("ENTITY::GET_ENTITY_SPEED","h->f32",me)>1.65 or ped("_IS_PED_ALERTED",h)
             or ped("IS_PED_FLEEING",h) or flag("PED::IS_PED_IN_COMBAT","h,h->b",h,me)
-            or ped("IS_PED_IN_MELEE_COMBAT",me) then return end
+            or ped("IS_PED_IN_MELEE_COMBAT",me) then return reject("speed or alert") end
+        if not flag("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY","h,h,i32,i32->b",me,h,1,1) then return reject("blocked") end
+        reason="approach ready"
     end
-    local model=N("ENTITY::GET_ENTITY_MODEL","h->u64",h)
-    if not model or model==0 then return end
-    return h,me,model,held and type(g)=="number" and g>=0,held or g~=-1
+    local m=N("ENTITY::GET_ENTITY_MODEL","h->u64",h)
+    if not m or m==0 then return reject("missing model") end
+    return h,me,m,paired,engaged
 end
-local function log(s) (vise.log or print)("[Shadow Step] "..s) end
 local function weapon(me)
     local ok,w=pcall(N,"WEAPON::GET_SELECTED_PED_WEAPON","h->u32",me)
     if not ok or type(w)~="number" or w==0 then return false,"unknown" end
@@ -67,12 +96,13 @@ local function observe(dt)
         watch=nil
     end
 end
-local target,player,model,remaining,duration
+local transition=0
 local scan,grace,lastR,lastF=0,0,false,false
 local function clear()
+    transition=0
     before,blade=nil,false
     target,player,model,remaining=nil,nil,nil,nil
-    scan,grace=.10,0
+    scan,grace=.05,0
 end
 local function update(dt)
     local r,f=vise.input.is_down("R"),vise.input.is_down("F")
@@ -82,18 +112,30 @@ local function update(dt)
     if dt<=0 or dt>.25 then clear() return end
     observe(dt)
     scan=scan-dt
-    if not target and scan>0 then return end
-    scan=.1
-    local h,p,m,paired,engaged=find(not remaining)
-    if not h then clear() return end
+    if not target and scan>0 and not choke and not strike then return end
+    scan=.05
+    local h,p,m,paired,engaged=find()
+    if not h then
+        -- A native grab may lock weapon selection before the grapple flags arrive.
+        if target and not remaining and reason=="restricted area" and transition>0 then
+            transition=transition-dt
+            return
+        end
+        clear() return
+    end
     if target and (target~=h or player~=p or model~=m) then clear() return end
     -- Sample before, during and immediately before issuing an attack.
     local hp=N("ENTITY::GET_ENTITY_HEALTH","h->i32",h)
-    if not (hp>0 and hp<=150) then clear() return end
+    local max=N("ENTITY::GET_ENTITY_MAX_HEALTH","h,b->i32",h,false)
+    if not (hp>0 and hp<=150 and max>0 and max<=150) then
+        reason="health "..tostring(hp).."/"..tostring(max)
+        clear() return
+    end
     if not engaged then
         if remaining then clear() return end
         if not target then local _,name=weapon(p) before=name end
-        target,player,model,grace=h,p,m,.5
+        transition=.35
+        target,player,model,grace=h,p,m,.85
         return
     end
     if not target then return end
@@ -104,18 +146,11 @@ local function update(dt)
         local current
         blade,current=weapon(p)
         log("before="..tostring(before).." held="..current)
-        duration=hp>125 and 2 or 3
+        duration=math.max(hp,max)>125 and 2 or 3
         remaining=duration
     else
         remaining=remaining-dt
         if not paired or remaining<=.00001 then clear() return end
-    end
-    if choke or strike then
-        local valid,who=pcall(N,"PED::_GET_PED_GRAPPLER","h->h",h)
-        if valid and type(who)=="string" and #who==16 and vise.native.handle_valid(who) and who~=p then
-            clear()
-            return
-        end
     end
     if choke then
         clear()
@@ -134,12 +169,20 @@ local function update(dt)
     end
 end
 local warned=false
+local previous,cooldown=false,0
+log("0.6.0-test.1 loaded")
 vise.on_tick(function(dt)
     local success,why=pcall(update,dt)
+    cooldown=cooldown-dt
+    if success and cooldown<=0 and ((observed and not previous) or ((lastR or lastF) and not remaining)) then
+        log(reason)
+        cooldown=.6
+    end
+    previous=observed
     if not success then
         clear()
         scan=2
-        if not warned then print("[Shadow Step] "..tostring(why)) warned=true end
+        if not warned then log(tostring(why)) warned=true end
     end
 end)
 vise.ui.on_hud(function()
